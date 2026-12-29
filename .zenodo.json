@@ -1,0 +1,19 @@
+{
+  "title": "Covering Design C(15, 8, 6) <= 273: Verified 273-Block Witness and Independent Audit",
+  "upload_type": "dataset",
+  "description": "Independently verified 273-block (15, 8, 6) covering design lowering the 2008 record C(15, 8, 6) <= 281 by 8 blocks, including La Jolla Covering Repository formatted blocks, standalone verifier, and structural diagnostics.",
+  "creators": [
+    {
+      "name": "Lyle, Wayde",
+      "affiliation": "Independent (Isle of Man)"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "covering designs",
+    "combinatorial designs",
+    "C(15,8,6)",
+    "La Jolla Covering Repository",
+    "discrete mathematics"
+  ]
+}
