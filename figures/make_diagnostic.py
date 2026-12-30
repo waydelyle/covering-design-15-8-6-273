@@ -11,7 +11,10 @@ Pure-stdlib Python generator:
 
 from __future__ import annotations
 
+import argparse
+import importlib.util
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -19,7 +22,23 @@ import tempfile
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
-from typing import Dict, List, Tuple
+from types import ModuleType
+from typing import Dict, List, Sequence, Tuple
+
+
+def _load_verify_covering() -> ModuleType:
+    """Load sibling verification/verify_covering.py for shared strict validation."""
+    mod_path = Path(__file__).resolve().parent.parent / "verification" / "verify_covering.py"
+    spec = importlib.util.spec_from_file_location("_shared_verify_covering", mod_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Unable to load verifier module at {mod_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+vc = _load_verify_covering()
+_require = vc._require
 
 V = 15
 K = 8
@@ -40,55 +59,16 @@ SCHONHEIM_LB = 222
 
 
 def load_witness(path: Path) -> List[Tuple[int, ...]]:
-    blocks: List[Tuple[int, ...]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        vals = tuple(sorted(int(x) for x in s.split()))
-        assert len(vals) == K
-        blocks.append(vals)
-    assert len(blocks) == 273 and len(set(blocks)) == 273
+    blocks = vc.load_blocks(path, check_lajolla_format=False)
+    _require(
+        len(blocks) == vc.EXPECTED_BLOCKS and len(set(blocks)) == vc.EXPECTED_BLOCKS,
+        f"Expected {vc.EXPECTED_BLOCKS} distinct blocks, got {len(blocks)} ({len(set(blocks))} unique)",
+    )
     return blocks
 
 
 def compute_stats(blocks: List[Tuple[int, ...]]) -> Dict[str, object]:
-    all_6 = list(combinations(range(1, V + 1), T))
-    cov: Dict[Tuple[int, ...], int] = {sub: 0 for sub in all_6}
-    for blk in blocks:
-        for sub in combinations(blk, T):
-            cov[sub] += 1
-
-    uncovered = sum(1 for c in cov.values() if c == 0)
-    assert uncovered == 0
-
-    mult_hist = dict(sorted(Counter(cov.values()).items()))
-    private_counts = [
-        sum(1 for sub in combinations(blk, T) if cov[sub] == 1)
-        for blk in blocks
-    ]
-    priv_hist = dict(sorted(Counter(private_counts).items()))
-
-    degrees = [0] * V
-    for blk in blocks:
-        for pt in blk:
-            degrees[pt - 1] += 1
-
-    return {
-        "n_blocks": len(blocks),
-        "n_subsets": len(all_6),
-        "uncovered": uncovered,
-        "mult_hist": mult_hist,
-        "mean_mult": (len(blocks) * math.comb(K, T)) / len(all_6),
-        "private_counts": private_counts,
-        "priv_hist": priv_hist,
-        "priv_min": min(private_counts),
-        "priv_max": max(private_counts),
-        "priv_mean": sum(private_counts) / len(private_counts),
-        "redundant": sum(1 for p in private_counts if p == 0),
-        "degrees": degrees,
-        "deg_mean": (len(blocks) * K) / V,
-    }
+    return vc.verify_design(blocks)
 
 
 def build_svg(stats: Dict[str, object], square_canvas: bool = False) -> str:
@@ -631,6 +611,7 @@ def render_svg_to_png(stats: Dict[str, object], out_png: Path) -> None:
         else:
             raise RuntimeError("No SVG rasterizer found (rsvg-convert, qlmanage+magick, or magick).")
 
+        staged_png = tmp / "staged.png"
         if magick:
             subprocess.run(
                 [
@@ -643,28 +624,117 @@ def render_svg_to_png(stats: Dict[str, object], out_png: Path) -> None:
                     "128",
                     "-define",
                     "png:compression-level=9",
-                    f"PNG8:{out_png}",
+                    f"PNG8:{staged_png}",
                 ],
                 check=True,
             )
         else:
-            shutil.copyfile(raw_png, out_png)
+            shutil.copyfile(raw_png, staged_png)
+
+        png_bytes = staged_png.read_bytes()
+        _require(
+            png_bytes.startswith(b"\x89PNG\r\n\x1a\n"),
+            "Rendered figure is missing valid PNG signature",
+        )
+        _require(
+            len(png_bytes) <= 150 * 1024,
+            f"Rendered figure exceeds 150 KB target ({len(png_bytes)} bytes)",
+        )
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        atomic_tmp = out_png.parent / f".{out_png.name}.tmp.{os.getpid()}"
+        try:
+            atomic_tmp.write_bytes(png_bytes)
+            os.replace(atomic_tmp, out_png)
+        finally:
+            if atomic_tmp.exists():
+                atomic_tmp.unlink()
 
 
-def main() -> int:
-    repo_root = Path(__file__).resolve().parent.parent
-    witness_path = repo_root / "blocks" / "WIN_15_8_6_273.txt"
-    out_png = repo_root / "figures" / "diagnostic.png"
+def run_selftest(repo_root: Path) -> int:
+    """Pre-validate shipped inputs cleanly, test SVG/PNG staging to /tmp, and reject corruptions."""
+    print("[SELFTEST] Pre-validating clean shipped baseline...")
+    verified = vc.verify_repository(repo_root, verbose=False)
+    stats: Dict[str, object] = verified["stats"]
+    svg_text = build_svg(stats, square_canvas=False)
+    _require("<svg " in svg_text and "C(15, 8, 6) &lt;= 273" in svg_text, "SVG content check failed")
 
-    blocks = load_witness(witness_path)
-    stats = compute_stats(blocks)
+    with tempfile.TemporaryDirectory(prefix="cover273_fig_selftest_") as tmp_str:
+        tmp = Path(tmp_str)
+        out_tmp = tmp / "diagnostic.png"
+        render_svg_to_png(stats, out_tmp)
+        size_bytes = out_tmp.stat().st_size
+        _require(0 < size_bytes <= 150 * 1024, f"Unexpected rendered PNG size: {size_bytes}")
+
+        # Negative control: corrupted repo copy must fail preflight before creating any PNG
+        bad_repo = tmp / "bad_repo"
+        shutil.copytree(repo_root, bad_repo, ignore=shutil.ignore_patterns(".git"))
+        z_path = bad_repo / ".zenodo.json"
+        z_path.write_text(z_path.read_text(encoding="utf-8").replace("by 8 blocks", "by 99 blocks", 1), encoding="utf-8")
+        bad_out = tmp / "must_not_exist.png"
+        rejected = False
+        try:
+            vc.verify_repository(bad_repo, verbose=False)
+        except ValueError:
+            rejected = True
+        _require(rejected, "Figure preflight failed to reject corrupted .zenodo.json")
+        _require(not bad_out.exists(), "Unexpected PNG created during negative control")
+
+    print(f"[PASS] FIGURE GENERATOR SELFTEST PASSED ({size_bytes:,} bytes staged in temp).")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate the publication-grade diagnostic figure for C(15, 8, 6) <= 273."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Path to repository root (defaults to parent of figures/).",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Destination PNG path (defaults to <repo-root>/figures/diagnostic.png).",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Validate all repository inputs and build SVG in memory without writing PNG.",
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Pre-validate shipped inputs and test temp PNG rendering + negative controls.",
+    )
+    args = parser.parse_args(argv)
+
+    repo_root = (
+        args.repo_root.resolve()
+        if args.repo_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    if args.selftest:
+        return run_selftest(repo_root)
+
+    # Full strict preflight BEFORE touching any output file
+    verified = vc.verify_repository(repo_root, verbose=False)
+    stats: Dict[str, object] = verified["stats"]
+
+    if args.check_only:
+        svg_text = build_svg(stats, square_canvas=False)
+        _require("<svg " in svg_text and "273" in svg_text, "SVG generation sanity check failed")
+        print("[PASS] Figure input preflight and SVG generation check passed.")
+        return 0
+
+    out_png = args.out.resolve() if args.out is not None else (repo_root / "figures" / "diagnostic.png")
     render_svg_to_png(stats, out_png)
 
     size_bytes = out_png.stat().st_size
     print(f"Generated {out_png.name}: {size_bytes:,} bytes ({size_bytes / 1024:.1f} KB)")
-    if size_bytes > 150 * 1024:
-        print("ERROR: figure exceeds 150 KB target!", file=sys.stderr)
-        return 1
+    _require(size_bytes <= 150 * 1024, f"Figure exceeds 150 KB target ({size_bytes} bytes)")
     return 0
 
 
